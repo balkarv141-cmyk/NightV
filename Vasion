@@ -1,0 +1,208 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create app files
+        run: |
+          mkdir -p app/src/main/java/com/gagan/nightclock
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.gagan.nightclock'
+            compileSdk 34
+            defaultConfig { applicationId 'com.gagan.nightclock'; minSdk 26; targetSdk 33; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="रात की घड़ी" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".ClockActivity" android:showWhenLocked="true" android:turnScreenOn="true"
+                android:excludeFromRecents="true" android:launchMode="singleInstance"
+                android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"/>
+              <service android:name=".ClockService"/>
+            </application>
+          </manifest>
+          EOF
+          J=app/src/main/java/com/gagan/nightclock
+          cat > $J/MainActivity.java <<'EOF'
+          package com.gagan.nightclock;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+            private LinearLayout box;
+            private void button(String name, Runnable r) {
+              Button b = new Button(this); b.setText(name); b.setOnClickListener(v -> r.run()); box.addView(b);
+            }
+            private void pick(int style) {
+              getSharedPreferences("s", 0).edit().putInt("style", style).apply();
+              Toast.makeText(this, "घड़ी चुन ली", Toast.LENGTH_SHORT).show();
+            }
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(40, 100, 40, 40);
+              button("सुई घड़ी", () -> pick(0));
+              button("डिजिटल घड़ी", () -> pick(1));
+              button("रिंग घड़ी", () -> pick(2));
+              button("1. Permission दें", () -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                  Uri.parse("package:" + getPackageName()))));
+              button("2. चालू करें", () -> {
+                if (!Settings.canDrawOverlays(this)) { Toast.makeText(this, "पहले Permission दें", Toast.LENGTH_LONG).show(); return; }
+                startForegroundService(new Intent(this, ClockService.class));
+                Toast.makeText(this, "चालू हो गया। अब स्क्रीन बंद करें", Toast.LENGTH_LONG).show();
+              });
+              button("बंद करें", () -> stopService(new Intent(this, ClockService.class)));
+              button("देखें", () -> startActivity(new Intent(this, ClockActivity.class)));
+              setContentView(box);
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+          }
+          EOF
+          cat > $J/ClockService.java <<'EOF'
+          package com.gagan.nightclock;
+          import android.app.*;
+          import android.content.*;
+          import android.os.*;
+
+          public class ClockService extends Service {
+            private final Handler handler = new Handler(Looper.getMainLooper());
+            private final Runnable show = () -> startActivity(new Intent(this, ClockActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            private final BroadcastReceiver receiver = new BroadcastReceiver() {
+              @Override public void onReceive(Context c, Intent i) {
+                handler.removeCallbacks(show);
+                boolean open = ClockActivity.current != null;
+                if (open) ClockActivity.current.finish();
+                // power button dobara dabane par screen sach mein band ho jati hai
+                if (!open && Intent.ACTION_SCREEN_OFF.equals(i.getAction())) handler.postDelayed(show, 600);
+              }
+            };
+            @Override public void onCreate() {
+              super.onCreate();
+              NotificationChannel ch = new NotificationChannel("c", "रात की घड़ी", NotificationManager.IMPORTANCE_LOW);
+              getSystemService(NotificationManager.class).createNotificationChannel(ch);
+              startForeground(1, new Notification.Builder(this, "c").setContentTitle("रात की घड़ी चालू है")
+                  .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).build());
+              IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+              f.addAction(Intent.ACTION_USER_PRESENT);
+              registerReceiver(receiver, f);
+            }
+            @Override public int onStartCommand(Intent i, int flags, int id) { return START_STICKY; }
+            @Override public void onDestroy() { handler.removeCallbacks(show); unregisterReceiver(receiver); super.onDestroy(); }
+            @Override public IBinder onBind(Intent i) { return null; }
+          }
+          EOF
+          cat > $J/ClockActivity.java <<'EOF'
+          package com.gagan.nightclock;
+          import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.*;
+          import android.os.Bundle;
+          import android.view.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class ClockActivity extends Activity {
+            static ClockActivity current;
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              current = this;
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              WindowManager.LayoutParams lp = getWindow().getAttributes();
+              lp.screenBrightness = 0.05f;
+              getWindow().setAttributes(lp);
+              View v = new ClockView(this, getSharedPreferences("s", 0).getInt("style", 0));
+              v.setOnClickListener(x -> finish());
+              setContentView(v);
+              v.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                  | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            }
+            @Override protected void onUserLeaveHint() { finish(); }
+            @Override public void finish() { if (current == this) current = null; super.finish(); }
+            @Override protected void onDestroy() { if (current == this) current = null; super.onDestroy(); }
+
+            static class ClockView extends View {
+              private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final int style;
+              ClockView(Context c, int style) { super(c); this.style = style; setBackgroundColor(Color.BLACK); }
+              private void line(Canvas c, float x, float y, double turn, float from, float to, float w, int color) {
+                double a = turn * Math.PI * 2;
+                float sx = (float) Math.sin(a), sy = (float) -Math.cos(a);
+                p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(w); p.setColor(color);
+                c.drawLine(x + sx * from, y + sy * from, x + sx * to, y + sy * to, p);
+              }
+              private void text(Canvas c, String s, float x, float y, float size, int color) {
+                p.setStyle(Paint.Style.FILL); p.setTextSize(size); p.setColor(color); p.setTextAlign(Paint.Align.CENTER);
+                c.drawText(s, x, y, p);
+              }
+              @Override protected void onDraw(Canvas c) {
+                Calendar t = Calendar.getInstance();
+                float sec = t.get(Calendar.SECOND), min = t.get(Calendar.MINUTE) + sec / 60,
+                    hour = t.get(Calendar.HOUR) + min / 60;
+                // screen par nishan na pade, isliye har minute thoda khiskao
+                int step = t.get(Calendar.MINUTE) % 10;
+                float x = getWidth() / 2f + (step - 5) * 3, y = getHeight() / 2f + (step - 5) * 6,
+                    r = Math.min(getWidth(), getHeight()) * 0.43f;
+                String time = new SimpleDateFormat("hh:mm", Locale.US).format(t.getTime());
+                String date = new SimpleDateFormat("EEEE, d MMMM", new Locale("hi", "IN")).format(t.getTime());
+                p.setStrokeCap(Paint.Cap.ROUND);
+                if (style == 0) {
+                  int green = 0xFF8DFFB8;
+                  for (int i = 0; i < 60; i++) line(c, x, y, i / 60.0, r * (i % 5 == 0 ? .91f : .96f), r, i % 5 == 0 ? 9 : 3, green);
+                  for (int i = 1; i <= 12; i++) {
+                    double a = i / 12.0 * Math.PI * 2;
+                    text(c, "" + i, x + (float) Math.sin(a) * r * .77f, y - (float) Math.cos(a) * r * .77f + r * .06f, r * .17f, green);
+                  }
+                  line(c, x, y, hour / 12, 0, r * .48f, 22, green);
+                  line(c, x, y, min / 60, 0, r * .68f, 14, green);
+                  line(c, x, y, sec / 60, 0, r * .85f, 5, 0xFFFF6B5A);
+                } else if (style == 1) {
+                  text(c, time, x, y, r * .72f, 0xFFFFB347);
+                  text(c, date, x, y + r * .35f, r * .13f, 0xFFC9822E);
+                } else {
+                  float[] v = {hour / 12, min / 60, sec / 60};
+                  int[] col = {0xFF4FB4FF, 0xFFB183FF, 0xFFFF6FAE};
+                  for (int i = 0; i < 3; i++) {
+                    float q = r * (1 - i * .11f);
+                    p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(r * .05f); p.setColor(col[i]);
+                    c.drawArc(x - q, y - q, x + q, y + q, -90, v[i] * 360, false, p);
+                  }
+                  text(c, time, x, y + r * .1f, r * .34f, Color.WHITE);
+                }
+                postInvalidateDelayed(500);
+              }
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NightClock-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
